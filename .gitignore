@@ -1,0 +1,25 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables & secrets
+.env
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Distribution & packaging
+build/
+dist/
+*.egg-info/
+
+# macOS system files
+.DS_Store
+
+# VS Code local settings (optional - remove if you want to share workspace settings)
+.vscode/
