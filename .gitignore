@@ -23,3 +23,6 @@ dist/
 
 # VS Code local settings (optional - remove if you want to share workspace settings)
 .vscode/
+
+# Others
+workspace/
