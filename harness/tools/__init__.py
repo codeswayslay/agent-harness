@@ -3,3 +3,5 @@ from harness.tools.registry import registry
 
 # Import each tool module for its side effects (the @tool decorators run on import). For a new tool category, add its import here
 from harness.tools import filesystem # noqa: F401 - imported for side effects
+
+from harness.tools import git # noqa: F401
