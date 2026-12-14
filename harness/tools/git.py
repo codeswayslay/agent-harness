@@ -7,9 +7,7 @@ All operations run with the workspace as the working directory - pinned by code,
 import subprocess
 from harness.tools.registry import tool
 from harness.tools.filesystem import WORKSPACE
-
-# Timeout for every git invocation, in seconds. Git operations should be fast on a local repo. If one hangs, kill it rather than freeze the agent
-GIT_TIMEOUT = 10
+from harness.config import GIT_TIMEOUT
 
 def _run_git(*args: str) -> str:
     """
