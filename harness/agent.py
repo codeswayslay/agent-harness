@@ -24,6 +24,20 @@ else:
     client = OpenAI() # reads openai api key from env with default base url embedded in library
     EXTRA_BODY = {}
 
+# Maximum number of tool-call rounds per user turn. When hit, the harness forces the model to summarize what it did and hand control back to the user, instead of letting the loop run indefinitely.
+STEP_BUDGET = 25
+
+# The synthetic system message injected when the step budget is exceeded. It tells the model why it's being asked to stop and what shape its response should take.
+BUDGET_HIT_MESSAGE = f"""\
+You've reached the step budget for this turn ({STEP_BUDGET} tool calls). Do not make any more tool calls. Instead, respond directly to the user with:
+
+1. What you accomplished in this turn.
+2. What remains to be done.
+3. What the user should ask next to continue the work.
+
+Your response will be the final message for this turn. The user will reply to it and you can continue from there.
+"""
+
 SYSTEM_PROMPT = """
 You are a coding assistant running in a terminal, helping a software engineer with software engineering tasks.
 
@@ -39,6 +53,12 @@ You also have six git tools - git_status, git_diff, git_log, git_commit, git_che
 - Write meaningful commit messages - describe what changed and why, in present tense (e.g., "add user authentication module").
 - Branch experiments. When trying an alternative approach, create a branch first so the main line of work stays intact.
 
+You have one more tool: 'bash'. It executes shell commands in the workspace with full shell interpretations - pipes, redirects, and command chaining all work. Use bash for anything the specific tools above don't cover: running scripts (python foo.py, node foo.js), invoking system utilities (grep, find, curl, wc, sort, awk), installing pacakges (pip install ...), or exploring the environment (ls, pwd, which python).
+
+Prefer the specific tools when they apply. If the task is to read a file, use 'read', not 'bash("cat file.md")'. If the task is to commit, use 'git_commit', not 'bash("git commit ...")'. The specific tools are safer, faster, and clearer to trace. Reach for 'bash' when the specific tools don't cover what you need - which is often, because software work is varied.
+
+Bash commands see the workspace as their working directory. 'cd' inside a bash command does not persist to the next tool call; each bash invocation starts fresh from the workspace root.
+
 The workspace contains an 'AGENTS.md' file - your durable memory across sessions. It is automatically loaded into your context at the start of every session. Update it (using the 'write' tool) when you learn something worth remembering for future sessions. Good things to write:
 - Project context: what this codebase is, what it does, who uses it.
 - Conventions you've observed: code style, libraries, naming patterns.
@@ -46,7 +66,7 @@ The workspace contains an 'AGENTS.md' file - your durable memory across sessions
 - Gotchas: quirks, non-obvious dependencies, things that have tripped up earlier sessions.
 - Active tasks: what's currently being worked on (clear when complete)
 
-When updating AGENTS.md, preserve the existing structure (the section headings). Add to the relevant section instead of replacing the whole file. If the section starts with a parenthetical hint like "(what is this project)", replace the hint with real content as you fill it in.
+When updating AGENTS.md, **preserve the existing structure (the section headings)**. Add to the relevant section instead of replacing the whole file. If the section starts with a parenthetical hint like "(what is this project)", replace the hint with real content as you fill it in.
 """
 
 def run():
@@ -89,22 +109,48 @@ def run():
             "content": user_input
         })
 
-        #4. Call the model with the full conversation so far and the available tools
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=messages,
-            extra_body=EXTRA_BODY,
-            tools=registry.get_schemas()
-        )
+        # Full react dispatch loop - replaces the single-round dispatch
+        step_count = 0
 
-        #5. Extract the message object from the model so we can see if there are any tool calls made. Tool calls should be handled before producing the user-facing reply. Minimum-viable dispatch: one round only.
-        message = response.choices[0].message
+        while True:
+            #4. Call the model with the full conversation so far and the available tools
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                extra_body=EXTRA_BODY,
+                tools=registry.get_schemas()
+            )
 
-        if message.tool_calls:
-            # Step 1: record the model's tool-call message in the conversation history so the upcoming tool-result messages have something to reference
+            #5. Extract the message object from the model so we can see if there are any tool calls made. Tool calls should be handled before producing the user-facing reply. Minimum-viable dispatch: one round only.
+            message = response.choices[0].message
+
+            #6. If no tool calls are made, break out of the react dispatch loop
+            if not message.tool_calls:
+                break
+
+            #7. If tool calls were made but step count has reached the budget limit, then respond with the budget hit message and break out of react dispatch loop
+            if step_count >= STEP_BUDGET:
+                messages.append({
+                    "role": "system",
+                    "content": BUDGET_HIT_MESSAGE
+                })
+
+                response = client.chat.completions.create(
+                    model=MODEL,
+                    messages=messages,
+                    extra_body=EXTRA_BODY,
+                    tools=registry.get_schemas(),
+                    tool_choice="none"
+                )
+
+                message = response.choices[0].message
+
+                break
+
+            #8. If tool calls were made and step count is still within budget, record the model's tool-call message in the conversation history so the upcoming tool-result messages have something to reference
             messages.append(message)
 
-            # Step 2: run each requested tool and append its result to the conversation history using the matching tool_call_id so the model can pair them up.
+            #9. Run each requested tool and append its result to the conversation history using the matching tool_call_id so the model can pair them up.
             for call in message.tool_calls:
                 arguments = json.loads(call.function.arguments)
                 result = registry.dispatch(call.function.name, arguments)
@@ -114,27 +160,24 @@ def run():
                     "content": result,
                 })
 
-            # Step 3: re-call the model with the latest conversation history (putting the conversation history in the model's context). This second call produces the model's final text reply.
-            response = client.chat.completions.create(
-                model=MODEL,
-                messages=messages,
-                extra_body=EXTRA_BODY,
-                tools=registry.get_schemas()
+            step_count += 1
+        
+        # After the dispatch loop: 'message.content' should have real text. if it doesn't, something unexpected happened (rare API edge case or a bug in the loop termination logic). Raise loudly rather than silently substituting a placeholder - silent fallbacks hide real problems and are exactly why we are removing the none-content workaround '(no text response - used tools only)'
+        if not message.content:
+            raise RuntimeError(
+                "Loop terminated but message.content is empty. "
+                "This shouldn't happen - check the API response and the termination logic."
             )
+        
+        assistant_message = message.content
 
-            # Step 4: extract the updated messsage object
-            message = response.choices[0].message
-
-        #6. Extract the response from the model
-        assistant_message = message.content or "(no text response - used tools only)"
-
-        #7. Append the assistant's response to the conversation history
+        #10. Append the assistant's response to the conversation history
         messages.append({
             "role": "assistant",
             "content": assistant_message
         })
 
-        #8. Show the user the assistant's response
+        #11. Show the user the assistant's response
         print(f"\nassistant> {assistant_message}\n")
 
 if __name__ == "__main__":
